@@ -1,0 +1,268 @@
+package top.catmeowgo.tinycat;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonObject;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitTask;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+
+/**
+ * TinyCat Paper 插件：内嵌一个 HTTP 服务（JDK 自带 HttpServer，不依赖额外库），
+ * 协议与 TinyCat 服务端完全一致：/api/status /api/session /api/poll /api/cmd。
+ * 所有 Bukkit API 调用都切回主线程执行，网页端的操作不会把服务器搞崩。
+ */
+public class TinyCatPlugin extends JavaPlugin {
+  private final Gson gson = new Gson();
+  private final Map<String, Sess> sessions = new ConcurrentHashMap<>();
+  private HttpServer http;
+  private BukkitTask tickTask;
+
+  static class Sess {
+    String sid, name;
+    int eid;
+    final List<JsonObject> q = new ArrayList<>();
+    final List<Runnable> waiters = new ArrayList<>();
+    long lastPoll = System.currentTimeMillis();
+    double x, y, z, yaw;
+  }
+
+  @Override
+  public void onEnable() {
+    saveDefaultConfig();
+    int port = getConfig().getInt("http-port", 8787);
+    String host = getConfig().getString("http-host", "0.0.0.0");
+    try {
+      http = HttpServer.create(new InetSocketAddress(host, port), 0);
+      http.setExecutor(Executors.newFixedThreadPool(4));
+      http.createContext("/", this::handle);
+      http.start();
+      getLogger().info("TinyCat 网页直连已启动: http://" + host + ":" + port + "/  （网页端填这个地址就能直连）");
+    } catch (IOException e) {
+      getLogger().severe("TinyCat HTTP 启动失败: " + e.getMessage());
+    }
+    tickTask = Bukkit.getScheduler().runTaskTimer(this, this::tick, 20L, 20L);
+  }
+
+  @Override
+  public void onDisable() {
+    if (tickTask != null) tickTask.cancel();
+    if (http != null) http.stop(0);
+  }
+
+  @Override
+  public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+    sender.sendMessage("TinyCat 直连地址端口: " + getConfig().getInt("http-port", 8787) + "，网页端填 http://<服务器IP>:" + getConfig().getInt("http-port", 8787));
+    return true;
+  }
+
+  // ---------- HTTP ----------
+  private void handle(HttpExchange ex) throws IOException {
+    try {
+      String path = ex.getRequestURI().getPath();
+      if ("OPTIONS".equalsIgnoreCase(ex.getRequestMethod())) { send(ex, 204, ""); return; }
+      if (path.equals("/api/status")) {
+        JsonObject o = new JsonObject(); o.addProperty("ok", true); o.addProperty("name", "TinyCat Paper");
+        o.addProperty("version", "Paper " + Bukkit.getMinecraftVersion() + " · TinyCat 1.0");
+        JsonObject pl = new JsonObject(); pl.addProperty("online", Bukkit.getOnlinePlayers().size()); pl.addProperty("max", Bukkit.getMaxPlayers());
+        o.add("players", pl); o.addProperty("motd", Bukkit.getMotd());
+        send(ex, 200, gson.toJson(o)); return;
+      }
+      if (path.equals("/api/session") && "POST".equalsIgnoreCase(ex.getRequestMethod())) {
+        JsonObject j = readJson(ex.getRequestBody());
+        String nm = j.has("name") ? j.get("name").getAsString().replaceAll("[^A-Za-z0-9_]", "") : "Player";
+        if (nm.length() < 3) nm = "Player" + (100 + new Random().nextInt(900));
+        if (nm.length() > 16) nm = nm.substring(0, 16);
+        Sess s = new Sess(); s.sid = "pt" + UUID.randomUUID().toString().replace("-", "").substring(0, 10); s.name = nm; s.eid = 5000 + new Random().nextInt(4000);
+        sessions.put(s.sid, s);
+        final String fnm = nm;
+        // 在主线程取出生点并发初始数据
+        Bukkit.getScheduler().runTask(this, () -> {
+          World w = Bukkit.getWorlds().get(0); Location sp = w.getSpawnLocation();
+          s.x = sp.getX() + 0.5; s.y = Math.max(0, sp.getY()); s.z = sp.getZ() + 0.5;
+          push(s, msg("log", "msg", "正在进入 Paper 服务器…"));
+          JsonObject sm = new JsonObject(); sm.addProperty("t", "spawn"); sm.addProperty("version", "TinyCat Paper");
+          sm.addProperty("x", s.x); sm.addProperty("y", s.y); sm.addProperty("z", s.z); push(s, sm);
+          int rx = s.x < 0 ? (int) Math.floor(s.x) >> 4 : (int) s.x >> 4, rz = s.z < 0 ? (int) Math.floor(s.z) >> 4 : (int) s.z >> 4;
+          int rad = Math.max(0, Math.min(4, getConfig().getInt("chunk-radius", 2)));
+          for (int dx = -rad; dx <= rad; dx++) for (int dz = -rad; dz <= rad; dz++) {
+            final int cx = rx + dx, cz = rz + dz;
+            Bukkit.getScheduler().runTaskLater(this, () -> sendChunk(w, s, cx, cz), (long) (1 + Math.abs(dx) + Math.abs(dz)) * 2L);
+          }
+          Bukkit.getScheduler().runTaskLater(this, () -> push(s, invMsg(s)), 10L);
+          bcast(sys(fnm + " 加入了游戏"), s);
+        });
+        JsonObject r = new JsonObject(); r.addProperty("ok", true); r.addProperty("sid", s.sid);
+        send(ex, 200, gson.toJson(r)); return;
+      }
+      if (path.equals("/api/poll")) {
+        Map<String, String> qp = query(ex.getRequestURI().getQuery());
+        Sess s = sessions.get(qp.getOrDefault("sid", ""));
+        if (s == null) { JsonObject r = new JsonObject(); r.addProperty("ok", false); r.addProperty("gone", true); r.addProperty("next", 0); r.add("msgs", gson.toJsonTree(new ArrayList<>())); send(ex, 200, gson.toJson(r)); return; }
+        int since = parseInt(qp.get("since"), 0); long wait = Math.min(parseInt(qp.get("wait"), 12000), 25000);
+        long end = System.currentTimeMillis() + wait;
+        synchronized (s) { if (since > s.q.size()) since = 0; }
+        while (System.currentTimeMillis() < end) {
+          synchronized (s) { if (s.q.size() > since) break; }
+          try { Thread.sleep(100); } catch (InterruptedException ie) { break; }
+        }
+        s.lastPoll = System.currentTimeMillis();
+        List<JsonObject> msgs; int next;
+        synchronized (s) { if (since > s.q.size()) since = 0; msgs = new ArrayList<>(s.q.subList(since, s.q.size())); next = s.q.size(); }
+        JsonObject r = new JsonObject(); r.addProperty("ok", true); r.addProperty("gone", false); r.add("msgs", gson.toJsonTree(msgs)); r.addProperty("next", next);
+        send(ex, 200, gson.toJson(r)); return;
+      }
+      if (path.equals("/api/cmd") && "POST".equalsIgnoreCase(ex.getRequestMethod())) {
+        JsonObject j = readJson(ex.getRequestBody());
+        Sess s = sessions.get(j.has("sid") ? j.get("sid").getAsString() : "");
+        if (s != null) Bukkit.getScheduler().runTask(this, () -> handleCmd(s, j));
+        JsonObject r = new JsonObject(); r.addProperty("ok", s != null); send(ex, 200, gson.toJson(r)); return;
+      }
+      send(ex, 404, "{\"ok\":false,\"error\":\"not found\"}");
+    } catch (Exception e) {
+      getLogger().warning("HTTP 处理出错: " + e);
+      try { send(ex, 500, "{\"ok\":false,\"error\":\"internal\"}"); } catch (Exception ignored) {}
+    }
+  }
+
+  // ---------- 游戏逻辑（全部主线程） ----------
+  private void tick() {
+    if (sessions.isEmpty()) return;
+    World w = Bukkit.getWorlds().get(0);
+    List<JsonObject> list = new ArrayList<>();
+    for (Entity e : w.getEntities()) {
+      if (e instanceof Player) continue;
+      String type = e.getType().getKey().getKey();
+      JsonObject o = new JsonObject(); o.addProperty("id", e.getEntityId()); o.addProperty("k", "mob"); o.addProperty("n", type);
+      Location l = e.getLocation(); o.addProperty("x", Math.round(l.getX() * 10) / 10.0); o.addProperty("y", Math.round(l.getY() * 10) / 10.0); o.addProperty("z", Math.round(l.getZ() * 10) / 10.0);
+      o.addProperty("yaw", Math.round(Math.toDegrees(l.getYaw()) * 10) / 10.0); list.add(o);
+    }
+    for (Sess s : sessions.values()) {
+      if (System.currentTimeMillis() - s.lastPoll > 60000) { sessions.remove(s.sid); continue; }
+      List<JsonObject> out = new ArrayList<>(list);
+      for (Sess o : sessions.values()) if (o != s) {
+        JsonObject p = new JsonObject(); p.addProperty("id", o.eid); p.addProperty("k", "player"); p.addProperty("n", o.name);
+        p.addProperty("x", o.x); p.addProperty("y", o.y); p.addProperty("z", o.z); p.addProperty("yaw", o.yaw); out.add(p);
+      }
+      JsonObject m = new JsonObject(); m.addProperty("t", "entities"); m.add("list", gson.toJsonTree(out)); push(s, m);
+    }
+  }
+
+  private void handleCmd(Sess s, JsonObject j) {
+    World w = Bukkit.getWorlds().get(0);
+    String t = j.has("t") ? j.get("t").getAsString() : "chat";
+    if (t.equals("quit")) { sessions.remove(s.sid); push(s, msg("end", "reason", "quit")); bcast(sys(s.name + " 离开了游戏"), s); return; }
+    if (j.has("x")) { s.x = j.get("x").getAsDouble(); s.y = j.get("y").getAsDouble(); s.z = j.get("z").getAsDouble(); }
+    if (t.equals("chat")) {
+      String text = j.has("text") ? j.get("text").getAsString().trim() : "";
+      if (text.isEmpty()) return;
+      if (text.startsWith("/")) {
+        // 只放行白名单指令，避免网页端执行 op/stop 等危险指令
+        if (text.equals("/list")) { StringBuilder sb = new StringBuilder("在线玩家："); for (Player p : Bukkit.getOnlinePlayers()) sb.append(p.getName()).append(' '); push(s, sys(sb.toString())); }
+        else push(s, sys("TinyCat 网页端只允许 /list 和聊天"));
+        return;
+      }
+      String line = "<" + s.name + "> " + text;
+      Bukkit.getScheduler().runTask(this, () -> { for (Player p : Bukkit.getOnlinePlayers()) p.sendMessage(line); getLogger().info(line); });
+      bcast(chat(line), null); return;
+    }
+    if (t.equals("dig")) {
+      int x = (int) Math.floor(j.get("x").getAsDouble()), y = (int) Math.floor(j.get("y").getAsDouble()), z = (int) Math.floor(j.get("z").getAsDouble());
+      if (y < 1 || y > 255) { push(s, sys("这里挖不动")); return; }
+      Block b = w.getBlockAt(x, y, z);
+      if (b.isEmpty() || b.getType() == Material.BEDROCK) { push(s, sys("这里挖不动")); return; }
+      Material old = b.getType(); b.setType(Material.AIR, false);
+      bcast(block(x, y, z, "air"), null);
+      push(s, sys("挖掉了 " + old.getKey().getKey()));
+      return;
+    }
+    if (t.equals("place")) {
+      int x = (int) Math.floor(j.get("x").getAsDouble()), y = (int) Math.floor(j.get("y").getAsDouble()), z = (int) Math.floor(j.get("z").getAsDouble());
+      int f = j.has("face") ? j.get("face").getAsInt() : 1;
+      switch (f) { case 0: x--; break; case 1: x++; break; case 2: y--; break; case 3: y++; break; case 4: z--; break; case 5: z++; break; default: break; }
+      if (y < 1 || y > 255) return;
+      Block b = w.getBlockAt(x, y, z);
+      if (!b.isEmpty()) return;
+      b.setType(Material.STONE, false);
+      bcast(block(x, y, z, "stone"), null);
+      return;
+    }
+  }
+
+  private void sendChunk(World w, Sess s, int cx, int cz) {
+    // 逐个方块取名字，只填非空气方块（网页端本地世界 0..255 高）
+    List<String> pal = new ArrayList<>(); Map<String, Integer> pi = new HashMap<>(); List<Integer> data = new ArrayList<>();
+    int bx = cx * 16, bz = cz * 16;
+    for (int lx = 0; lx < 16; lx++) for (int lz = 0; lz < 16; lz++) for (int y = 0; y <= 120; y++) {
+      Block b = w.getBlockAt(bx + lx, y, bz + lz);
+      if (b.isEmpty()) continue;
+      String nm = b.getType().getKey().getKey(); if (nm.endsWith("_air")) continue;
+      int idx = pi.computeIfAbsent(nm, k -> { pal.add(k); return pal.size() - 1; });
+      data.add(bx + lx); data.add(y); data.add(bz + lz); data.add(idx);
+    }
+    JsonObject m = new JsonObject(); m.addProperty("t", "chunk"); m.addProperty("cx", cx); m.addProperty("cz", cz);
+    m.add("pal", gson.toJsonTree(pal)); m.add("data", gson.toJsonTree(data)); push(s, m);
+  }
+
+  private JsonObject invMsg(Sess s) {
+    List<JsonObject> items = new ArrayList<>();
+    // 网页端连进来的玩家映射到的 Bukkit 玩家（同名在线时显示他的背包，否则给默认方块）
+    Player pl = Bukkit.getPlayerExact(s.name);
+    if (pl != null) {
+      int slot = 0;
+      for (ItemStack it : pl.getInventory().getStorageContents()) {
+        if (it == null || it.getType().isAir()) { slot++; continue; }
+        JsonObject o = new JsonObject(); o.addProperty("slot", slot); String nm = it.getType().getKey().getKey();
+        o.addProperty("name", nm); o.addProperty("n", it.getAmount()); o.addProperty("d", nm); items.add(o); slot++;
+      }
+    } else {
+      String[] names = {"oak_planks", "dirt", "stone"};
+      for (int i = 0; i < names.length; i++) { JsonObject o = new JsonObject(); o.addProperty("slot", i); o.addProperty("name", names[i]); o.addProperty("n", 64); o.addProperty("d", names[i]); items.add(o); }
+    }
+    JsonObject m = new JsonObject(); m.addProperty("t", "inv"); m.add("items", gson.toJsonTree(items)); return m;
+  }
+
+  private JsonObject msg(String t, String k, String v) { JsonObject o = new JsonObject(); o.addProperty("t", t); o.addProperty(k, v); return o; }
+  private JsonObject sys(String text) { return msg("sys", "text", text); }
+  private JsonObject chat(String text) { return msg("chat", "text", text); }
+  private JsonObject block(int x, int y, int z, String name) { JsonObject o = new JsonObject(); o.addProperty("t", "block"); o.addProperty("x", x); o.addProperty("y", y); o.addProperty("z", z); o.addProperty("name", name); return o; }
+  private void push(Sess s, JsonObject m) { synchronized (s) { if (s.q.size() > 4000) s.q.subList(0, 1000).clear(); s.q.add(m); } }
+  private void bcast(JsonObject m, Sess except) { for (Sess s : sessions.values()) if (s != except) push(s, m); }
+
+  // ---------- 小工具 ----------
+  private JsonObject readJson(InputStream in) throws IOException {
+    byte[] buf = in.readAllBytes(); String str = new String(buf, StandardCharsets.UTF_8);
+    try { return gson.fromJson(str.isEmpty() ? "{}" : str, JsonObject.class); } catch (Exception e) { return new JsonObject(); }
+  }
+  private void send(HttpExchange ex, int code, String body) throws IOException {
+    byte[] b = body.getBytes(StandardCharsets.UTF_8);
+    ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+    ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+    ex.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+    ex.getResponseHeaders().set("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    ex.sendResponseHeaders(code, code == 204 ? -1 : b.length);
+    if (code != 204) try (OutputStream os = ex.getResponseBody()) { os.write(b); }
+    ex.close();
+  }
+  private static Map<String, String> query(String q) { Map<String, String> m = new HashMap<>(); if (q == null) return m; for (String kv : q.split("&")) { int i = kv.indexOf('='); if (i > 0) m.put(kv.substring(0, i), kv.substring(i + 1)); } return m; }
+  private static int parseInt(String s, int d) { try { return Integer.parseInt(s); } catch (Exception e) { return d; } }
+}

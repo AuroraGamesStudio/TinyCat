@@ -1,0 +1,1 @@
+{ "name": "tinycat-server", "version": "1.0.0", "description": "TinyMC 专用服务端 TinyCat（零依赖 Node）", "main": "server.js", "scripts": { "start": "node server.js" }, "license": "GPL-3.0" }

@@ -1,0 +1,6 @@
+name: TinyCatPlugin
+version: 1.0.0
+main: top.catmeowgo.tinycat.TinyCatPlugin
+api-version: '1.20'
+author: catmeowgo
+description: 让 TinyMC 网页端通过 http(s)://主机:端口 直连本 Paper 服务器
