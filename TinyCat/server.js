@@ -11,12 +11,13 @@ let nextSid = 1;
 const fs = require('fs'), vm = require('vm');
 const wgctx = { console: { log: () => {}, warn: () => {}, error: () => {} }, Math, JSON, Map, Set, Array, Object, Number, String, Boolean, BigInt, Uint8Array, Uint16Array, Uint32Array, Int32Array, Float32Array, Float64Array, DataView, ArrayBuffer, TextEncoder, TextDecoder, performance: { now: () => Date.now() }, MAX_BLOCKS: 8192 };
 wgctx.ASSETS = { tiles: new Proxy({ white: 1 }, { get: (t, k) => (k in t ? t[k] : 1) }) };
+wgctx.atob = atob; wgctx.Blob = Blob; wgctx.DecompressionStream = DecompressionStream; wgctx.Response = Response;
 wgctx.self = wgctx; wgctx.window = wgctx; wgctx.globalThis = wgctx;
 vm.createContext(wgctx);
-for (const f of ['worldgen_data.js', 'blocks.js', 'blockdata.js', 'worldgen.js', 'features.js', 'trees.js']) {
+for (const f of ['worldgen_data.js', 'blocks.js', 'blockdata.js', 'worldgen.js', 'features.js', 'trees.js', 'structures_data.js', 'structgen.js', 'structtypes.js']) {
   vm.runInContext(fs.readFileSync(__dirname + '/' + f, 'utf8'), wgctx, { filename: f });
 }
-vm.runInContext('globalThis.__BID = BID; globalThis.__BLOCKS = BLOCKS; globalThis.__WG = WG; globalThis.__Features = Features;', wgctx);
+vm.runInContext('globalThis.__BID = BID; globalThis.__BLOCKS = BLOCKS; globalThis.__WG = WG; globalThis.__Features = Features; globalThis.__SG = self.SG; globalThis.__SD = self.STRUCT_DATA;', wgctx);
 const BID = wgctx.__BID, REG = wgctx.__BLOCKS, WG = wgctx.__WG, Features = wgctx.__Features;
 Object.assign(wgctx, { WATER: BID.water, LAVA: BID.lava, HEIGHT: 384, MIN_Y: -64, SEA: 62, SECTIONS: 24, ALL_SECTIONS: 0xFFFFFF, clamp: (v, a, b) => Math.min(b, Math.max(a, v)), lerp: (a, b, t) => a + (b - a) * t, mod: (a, b) => ((a % b) + b) % b, ckey: (cx, cz) => (cx + 32768) * 65536 + (cz + 32768) });
 {
@@ -29,6 +30,18 @@ for (const k in BID) BLOCK_NAMES[BID[k]] = k;
 const PAL = BID; // name -> 原版方块 ID（与 Features/BLOCKS 同一套）
 const WG_SEED = BigInt(process.env.WORLD_SEED || '20261216');
 const gen = new WG.Generator(WG_SEED, wgctx.WG_DATA, PAL);
+const SG = wgctx.__SG, SD = wgctx.__SD;
+let SGready = false;
+try {
+  const smap = new Int32Array(SD.states.length * 2);
+  for (let i = 0; i < SD.states.length; i++) {
+    const name = SD.states[i].split('[')[0].replace('minecraft:', '');
+    const id = (['structure_void', 'structure_block', 'jigsaw'].includes(name)) ? undefined : BID[name];
+    smap[i * 2] = id === undefined ? -1 : id; smap[i * 2 + 1] = 0;
+  }
+  SG.setStateMap(smap, new Uint8Array(SD.states.length)); SG.setPalette(BID);
+  SG.ready.then(() => { SGready = true; }, () => { SGready = false; });
+} catch (e) { console.log('结构模块初始化失败: ' + e.message); }
 const MINY = gen.minY | 0, GH = gen.height | 0; // -64 / 384
 const chunkCache = new Map(); // 'cx,cz' -> {blocks,heightmap}
 const rawCache = new Map(); // 已包装的原始区块，供 Features 3x3 邻区块复用
@@ -57,7 +70,18 @@ function getChunk(cx, cz) {
   for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
     const nx = cx + dx, nz = cz + dz, nk = nx + ',' + nz;
     let w = rawCache.get(nk);
-    if (!w) { w = wrapChunk(gen.generate(nx, nz), nx, nz); if (rawCache.size > 200) rawCache.delete(rawCache.keys().next().value); rawCache.set(nk, w); }
+    if (!w) {
+      let r, sc = null;
+      try { if (SGready && SG && SG.forChunk) { sc = SG.forChunk(gen, nx, nz); if (sc && sc.beard) gen.beard = sc.beard; } } catch (e) { sc = null; }
+      r = gen.generate(nx, nz);
+      try { gen.beard = null; } catch (e) { }
+      if (sc && sc.starts && sc.starts.length && SG && SG.place) {
+        try { SG.place(gen, nx, nz, r.blocks, r.meta || new Uint8Array(r.blocks.length), r.heightmap, sc.starts); } catch (e) { if (!getChunk.swarned) { getChunk.swarned = true; console.log('结构放置出错: ' + e.message); } }
+      }
+      w = wrapChunk(r, nx, nz);
+      if (rawCache.size > 200) rawCache.delete(rawCache.keys().next().value);
+      rawCache.set(nk, w);
+    }
     proto.set(wgctx.ckey(nx, nz), w);
   }
   const world = { dim: 'overworld', minY: gen.minY, seedStr: String(WG_SEED), proto, chunks: new Map(), spills: null };
@@ -252,15 +276,16 @@ const srv = http.createServer((req, res) => {
   if (u.pathname === '/') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('TinyCat server is running. Connect from TinyMC with http(s)://' + (req.headers.host || 'host:port') + '  (/api/status)'); }
   json(res, 404, { ok: false, error: 'not found' });
 });
-try { const t0 = Date.now(); for (let cx = -VIEW_R; cx <= VIEW_R; cx++) for (let cz = -VIEW_R; cz <= VIEW_R; cz++) chunkMsg(cx, cz); console.log('TinyMC 世界生成器就绪（种子 ' + WG_SEED + '，出生点区块预热 ' + (Date.now() - t0) + 'ms，地表 y=' + surfaceY(0, 0) + '）'); } catch (e) { console.log('世界预热出错: ' + e.message); }
-srv.listen(PORT, HOST, () => console.log('TinyCat on ' + HOST + ':' + PORT + '  world=TinyMC 单人地形生成（按需流式加载）'));
-// 原版 Java 客户端端口（TCP）：默认开启，VANILLA=0 可关闭；端口 JAVA_PORT 默认 25565
-if (process.env.VANILLA !== '0') {
-  try { require('./vanilla.js').start({ port: +(process.env.JAVA_PORT || 25566), host: '127.0.0.1' }); }
-  catch (e) { console.log('原版 Java 端口未启动（缺 minecraft-protocol 依赖？）: ' + e.message); }
-}
-// 单端口复用：MUX_PORT（默认 8890）同时接受 HTTP 与 Minecraft Java 客户端
-if (MUX_PORT) {
-  try { require('./mux.js').start({ port: MUX_PORT, httpPort: PORT, javaPort: +(process.env.JAVA_PORT || 25566), host: HOST }); }
-  catch (e) { console.log('单端口复用未启动: ' + e.message); }
-}
+(async function boot() {
+  try { await wgctx.__SG.ready; SGready = true; } catch (e) { console.log('结构数据解压失败: ' + e.message); }
+  try { const t0 = Date.now(); for (let cx = -VIEW_R; cx <= VIEW_R; cx++) for (let cz = -VIEW_R; cz <= VIEW_R; cz++) chunkMsg(cx, cz); console.log('TinyMC 世界生成器就绪（种子 ' + WG_SEED + '，原版 Features + 结构管线，出生点预热 ' + (Date.now() - t0) + 'ms，地表 y=' + surfaceY(0, 0) + '）'); } catch (e) { console.log('世界预热出错: ' + e.message); }
+  srv.listen(PORT, HOST, () => console.log('TinyCat on ' + HOST + ':' + PORT + '  world=TinyMC 单人完整地形生成（按需流式加载）'));
+  if (process.env.VANILLA !== '0') {
+    try { require('./vanilla.js').start({ port: +(process.env.JAVA_PORT || 25566), host: '127.0.0.1' }); }
+    catch (e) { console.log('原版 Java 端口未启动（缺 minecraft-protocol 依赖？）: ' + e.message); }
+  }
+  if (MUX_PORT) {
+    try { require('./mux.js').start({ port: MUX_PORT, httpPort: PORT, javaPort: +(process.env.JAVA_PORT || 25566), host: HOST }); }
+    catch (e) { console.log('单端口复用未启动: ' + e.message); }
+  }
+})();
