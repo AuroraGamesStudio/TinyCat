@@ -9,23 +9,61 @@ const sessions = new Map();
 let nextSid = 1;
 // ===== 世界生成：直接用 TinyMC 单人模式的 WG.Generator（原版风格噪声生成） =====
 const fs = require('fs'), vm = require('vm');
-const wgctx = { console, performance: { now: () => Date.now() }, TextEncoder, TextDecoder, BigInt, Uint8Array, Uint16Array, Uint32Array, Int32Array, Float32Array, Float64Array, DataView, ArrayBuffer, Math, Map, Set, JSON };
+const wgctx = { console: { log: () => {}, warn: () => {}, error: () => {} }, Math, JSON, Map, Set, Array, Object, Number, String, Boolean, BigInt, Uint8Array, Uint16Array, Uint32Array, Int32Array, Float32Array, Float64Array, DataView, ArrayBuffer, TextEncoder, TextDecoder, performance: { now: () => Date.now() }, MAX_BLOCKS: 8192 };
+wgctx.ASSETS = { tiles: new Proxy({ white: 1 }, { get: (t, k) => (k in t ? t[k] : 1) }) };
 wgctx.self = wgctx; wgctx.window = wgctx; wgctx.globalThis = wgctx;
 vm.createContext(wgctx);
-vm.runInContext(fs.readFileSync(__dirname + '/worldgen_data.js', 'utf8'), wgctx, { filename: 'worldgen_data.js' });
-vm.runInContext(fs.readFileSync(__dirname + '/worldgen.js', 'utf8'), wgctx, { filename: 'worldgen.js' });
-const WG = vm.runInContext('WG', wgctx);
-const BLOCK_NAMES = ['air','stone','granite','diorite','andesite','deepslate','dirt','coarse_dirt','grass_block','podzol','mycelium','sand','red_sand','gravel','clay','water','lava','bedrock','sandstone','snow','snow_block','ice','packed_ice','calcite','tuff','dripstone_block','pointed_dripstone','oak_log','oak_leaves','birch_log','birch_leaves','spruce_log','spruce_leaves','short_grass','tall_grass','fern','dead_bush','cactus','terracotta','moss_block','mud','rooted_dirt','stone_bricks','iron_ore','coal_ore','copper_ore','gold_ore','redstone_ore','diamond_ore','lapis_ore','emerald_ore','glass','oak_planks','wheat','lily_pad','seagrass','kelp','bamboo','vine'];
-const PAL = {}; BLOCK_NAMES.forEach((n, i) => PAL[n] = i);
+for (const f of ['worldgen_data.js', 'blocks.js', 'blockdata.js', 'worldgen.js', 'features.js', 'trees.js']) {
+  vm.runInContext(fs.readFileSync(__dirname + '/' + f, 'utf8'), wgctx, { filename: f });
+}
+vm.runInContext('globalThis.__BID = BID; globalThis.__BLOCKS = BLOCKS; globalThis.__WG = WG; globalThis.__Features = Features;', wgctx);
+const BID = wgctx.__BID, REG = wgctx.__BLOCKS, WG = wgctx.__WG, Features = wgctx.__Features;
+Object.assign(wgctx, { WATER: BID.water, LAVA: BID.lava, HEIGHT: 384, MIN_Y: -64, SEA: 62, SECTIONS: 24, ALL_SECTIONS: 0xFFFFFF, clamp: (v, a, b) => Math.min(b, Math.max(a, v)), lerp: (a, b, t) => a + (b - a) * t, mod: (a, b) => ((a % b) + b) % b, ckey: (cx, cz) => (cx + 32768) * 65536 + (cz + 32768) });
+{
+  const MAXB = 8192, A = (n) => new Uint8Array(MAXB), WLOG = A(), ISFL = A(), SOLID = A(), OPAQ = A(), REPL = A(), FLMOD = A(), TORCH = A(), WET = A();
+  for (let i = 0; i < MAXB; i++) { const b = REG[i]; if (!b) continue; if (b.waterlogged) WLOG[i] = 1; if (b.shape === 2) ISFL[i] = 1; if (b.opaque) OPAQ[i] = 1; if (b.opaque && b.shape === 0 && b.solid) SOLID[i] = 1; if (b.replaceable) REPL[i] = 1; if (b.fluidKind === 'water') FLMOD[i] = 1; else if (b.fluidKind === 'lava') FLMOD[i] = 2; if (/^(.*_)?torch$/.test(b.key || '') && !b.solid) TORCH[i] = 1; }
+  Object.assign(wgctx, { WLOG, IS_FLUID: ISFL, SOLIDCUBE: SOLID, OPACITY: OPAQ, EMIT: A(), AOCUBE: SOLID, REPLACEABLE: REPL, FLUID_MOD: FLMOD, TORCHLIKE: TORCH, WET_EMIT: WET });
+}
+const BLOCK_NAMES = [];
+for (const k in BID) BLOCK_NAMES[BID[k]] = k;
+const PAL = BID; // name -> 原版方块 ID（与 Features/BLOCKS 同一套）
 const WG_SEED = BigInt(process.env.WORLD_SEED || '20261216');
 const gen = new WG.Generator(WG_SEED, wgctx.WG_DATA, PAL);
 const MINY = gen.minY | 0, GH = gen.height | 0; // -64 / 384
 const chunkCache = new Map(); // 'cx,cz' -> {blocks,heightmap}
+const rawCache = new Map(); // 已包装的原始区块，供 Features 3x3 邻区块复用
+function wrapChunk(r, cx, cz) {
+  const blocks = r.blocks, meta = r.meta || new Uint8Array(blocks.length);
+  const bs = new Array(24).fill(null), ms = new Array(24).fill(null);
+  for (let s2 = 0; s2 < 24; s2++) {
+    let any = false, anym = false; const d = new Uint8Array(4096), m = new Uint8Array(4096);
+    for (let i = 0; i < 4096; i++) { const v = blocks[(s2 << 12) + i]; if (v) any = true; const mv = meta[(s2 << 12) + i] || 0; if (mv) anym = true; d[i] = v; m[i] = mv; }
+    if (any) { const p = new Uint16Array(256); for (let i = 0; i < 256; i++) p[i] = i; bs[s2] = { p, d }; }
+    if (anym) ms[s2] = m;
+  }
+  return {
+    cx, cz, bs, ms, blocks, meta, heightmap: r.heightmap, qb: r.quartBiomes, wl: null, final: false,
+    getB(i) { return this.blocks[i]; },
+    setB(i, v) { this.blocks[i] = v; const s2 = i >> 12, o = i & 4095; if (!this.bs[s2] && v) { const p = new Uint16Array(256); for (let k = 0; k < 256; k++) p[k] = k; this.bs[s2] = { p, d: new Uint8Array(4096) }; } if (this.bs[s2]) this.bs[s2].d[o] = v; },
+    getM(i) { return this.meta[i] || 0; },
+    setM(i, v) { this.meta[i] = v; const s2 = i >> 12, o = i & 4095; if (!this.ms[s2] && v) this.ms[s2] = new Uint8Array(4096); if (this.ms[s2]) this.ms[s2][o] = v; }
+  };
+}
 function getChunk(cx, cz) {
   const k = cx + ',' + cz; let c = chunkCache.get(k);
   if (c) return c;
-  const r = gen.generate(cx, cz);
-  c = { blocks: r.blocks, heightmap: r.heightmap };
+  // 完整单人区块生成：WG 地形 + 原版 Features 装饰（树木/花草/矿石等），需要 3x3 邻区块（原始区块全局缓存复用）
+  const proto = new Map();
+  for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+    const nx = cx + dx, nz = cz + dz, nk = nx + ',' + nz;
+    let w = rawCache.get(nk);
+    if (!w) { w = wrapChunk(gen.generate(nx, nz), nx, nz); if (rawCache.size > 200) rawCache.delete(rawCache.keys().next().value); rawCache.set(nk, w); }
+    proto.set(wgctx.ckey(nx, nz), w);
+  }
+  const world = { dim: 'overworld', minY: gen.minY, seedStr: String(WG_SEED), proto, chunks: new Map(), spills: null };
+  const ch = proto.get(wgctx.ckey(cx, cz));
+  try { Features.decorate({}, world, ch); } catch (e) { if (!getChunk.warned) { getChunk.warned = true; console.log('Features 装饰出错: ' + e.message); } }
+  c = { blocks: ch.blocks, meta: ch.meta, heightmap: ch.heightmap };
   if (chunkCache.size > 120) chunkCache.delete(chunkCache.keys().next().value);
   chunkCache.set(k, c); return c;
 }
@@ -57,7 +95,7 @@ function chunkMsg(cx, cz) {
   const c = getChunk(cx, cz), data = [], pal = [], pi = new Map();
   for (let lz = 0; lz < 16; lz++) for (let lx = 0; lx < 16; lx++) {
     const top = c.heightmap ? c.heightmap[lz * 16 + lx] : 70;
-    const y0 = Math.max(0, top - 5), y1 = Math.min(255, top + 22);
+    const y0 = Math.max(0, top - 24), y1 = Math.min(255, top + 22);
     for (let y = y0; y <= y1; y++) {
       const id = c.blocks[((y - MINY) << 8) | (lz << 4) | lx]; if (!id) continue;
       const nm = BLOCK_NAMES[id] || ''; if (!nm) continue;
@@ -65,7 +103,7 @@ function chunkMsg(cx, cz) {
       data.push(cx * 16 + lx, y, cz * 16 + lz, idx);
     }
   }
-  m = { t: 'chunk', cx, cz, pal, data };
+  m = { t: 'chunk', cx, cz, pal, data, deep: { name: 'stone', hs: Array.from(c.heightmap || []) } };
   if (wireCache.size > 150) wireCache.delete(wireCache.keys().next().value);
   wireCache.set(k, m); return m;
 }
@@ -73,6 +111,12 @@ function q(s, o) { s.q.push(o); flush(s); }
 function flush(s) { if (s.waiters.length && s.q.length) { const w = s.waiters.shift(); w(); } }
 function bcast(o, except) { for (const s of sessions.values()) if (s !== except) q(s, o); }
 const items = []; let nextItemId = 7001;
+const opsFile = __dirname + '/ops.json';
+let ops = ['lanlan_cat','lanlan_cat_'];
+try { const o = JSON.parse(fs.readFileSync(opsFile, 'utf8')); if (Array.isArray(o)) ops = o; } catch (e) { }
+if (process.env.OPS) for (const n of process.env.OPS.split(',')) { n = n.trim(); if (n && !ops.includes(n)) ops.push(n); }
+function saveOps() { try { fs.writeFileSync(opsFile, JSON.stringify(ops)); } catch (e) { } }
+function isOp(n) { return ops.some(x => x.toLowerCase() === String(n).toLowerCase()); }
 const VIEW_R = 2;
 function streamChunks(s) {
   const pcx = Math.floor(s.x) >> 4, pcz = Math.floor(s.z) >> 4;
@@ -90,9 +134,12 @@ function entityList(self) {
     const dx = it.x - self.x, dz = it.z - self.z; if (dx * dx + dz * dz > 64 * 64) continue;
     out.push({ id: it.id, k: 'item', n: it.n, x: +it.x.toFixed(1), y: +it.y.toFixed(1), z: +it.z.toFixed(1), yaw: 0 });
   }
-  for (let i = 0; i < 4; i++) {
-    const sx = 8 + 4 * Math.sin(t * 0.3 + i * 1.7), sz = 8 + 4 * Math.cos(t * 0.25 + i * 1.7);
-    out.push({ id: 9001 + i, k: 'mob', n: 'sheep', x: +sx.toFixed(1), y: surfaceY(Math.round(sx), Math.round(sz)) + 1, z: +sz.toFixed(1), yaw: +(t * 0.3 + i).toFixed(1) });
+  const SPECIES = ['sheep', 'sheep', 'cow', 'cow', 'pig', 'pig', 'chicken', 'chicken'];
+  for (let i = 0; i < SPECIES.length; i++) {
+    // 慢速游荡：在出生点附近绕小圈（约 0.5 格/秒），不再快速滑行
+    const rad = 4 + (i % 3) * 3, ph = i * 1.9;
+    const sx = (i % 2 ? -1 : 1) * rad + 2.2 * Math.sin(t * 0.11 + ph), sz = 2 + 2.2 * Math.cos(t * 0.09 + ph);
+    out.push({ id: 9001 + i, k: 'mob', n: SPECIES[i], x: +sx.toFixed(2), y: surfaceY(Math.round(sx), Math.round(sz)) + 1, z: +sz.toFixed(2), yaw: +(t * 0.11 + ph).toFixed(2) });
   }
   return out;
 }
@@ -127,7 +174,23 @@ function handleCmd(s, j) {
     const text = String(j.text || '').slice(0, 200).trim(); if (!text) return true;
     if (text === '/kill') { s.health = 0; q(s, { t: 'death' }); bcast({ t: 'sys', text: s.name + ' 死了' }, s); setTimeout(() => { const ry = surfaceY(0, 0) + 2; s.health = 20; s.x = 0.5; s.y = ry; s.z = 0.5; q(s, { t: 'respawn', x: 0.5, y: ry, z: 0.5 }); q(s, { t: 'state', health: 20, food: 20 }); }, 2500); return true; }
     if (text === '/list') { q(s, { t: 'sys', text: '在线玩家(' + sessions.size + ')：' + [...sessions.values()].map(p => p.name).join(', ') }); return true; }
-    if (text === '/help') { q(s, { t: 'sys', text: 'TinyCat 指令：/list /kill /help' }); return true; }
+    if (text[0] === '/') {
+      const parts = text.slice(1).split(/\s+/), cmd = (parts[0] || '').toLowerCase(), args = parts.slice(1);
+      const say = (msg) => q(s, { t: 'sys', text: msg });
+      const needOp = () => { if (!isOp(s.name)) { say('你没有 OP 权限（需要管理员 /op 你）'); return false; } return true; };
+      if (cmd === 'help' || cmd === '?') { say('指令：/help /list /kill /spawn /home /tp <x> <y> <z> /give <方块> [数量] /gamemode <s|c> /time set <day|night> /seed /op <玩家> /deop <玩家>（后 7 个需要 OP）'); return true; }
+      if (cmd === 'list') { say('在线玩家(' + sessions.size + ')：' + [...sessions.values()].map(p => p.name).join(', ')); return true; }
+      if (cmd === 'spawn' || cmd === 'home') { const sy = surfaceY(0, 0) + 2; s.x = 0.5; s.y = sy; s.z = 0.5; q(s, { t: 'respawn', x: 0.5, y: sy, z: 0.5 }); say('已传送回出生点'); return true; }
+      if (cmd === 'kill') { s.health = 0; q(s, { t: 'death' }); bcast({ t: 'sys', text: s.name + ' 死了' }, s); setTimeout(() => { const ry = surfaceY(0, 0) + 2; s.health = 20; s.x = 0.5; s.y = ry; s.z = 0.5; q(s, { t: 'respawn', x: 0.5, y: ry, z: 0.5 }); q(s, { t: 'state', health: 20, food: 20 }); }, 2500); return true; }
+      if (cmd === 'seed') { say('世界种子：' + WG_SEED.toString() + '（TinyMC 单人同款生成器）'); return true; }
+      if (cmd === 'tp') { if (!needOp()) return true; const x = +args[0], y = +args[1], z = +args[2]; if (!isFinite(x) || !isFinite(y) || !isFinite(z)) { say('用法：/tp <x> <y> <z>'); return true; } s.x = x; s.y = y; s.z = z; q(s, { t: 'tp', x, y, z }); say('已传送到 ' + x + ' ' + y + ' ' + z); return true; }
+      if (cmd === 'give') { if (!needOp()) return true; let bn = (args[0] || '').replace(/^minecraft:/, ''); if (bn === 'grass' || bn === 'grassblock') bn = 'grass_block'; if (bn === 'planks') bn = 'oak_planks'; if (!BLOCK_NAMES.includes(bn) || bn === 'air') { say('未知方块：' + (args[0] || '') + '（例：grass_block / dirt / stone / oak_planks）'); return true; } const n = Math.min(999, Math.max(1, parseInt(args[1] || '64', 10) || 64)); let inv = s.inv.find(x => x.name === bn); if (inv) inv.n = Math.min(999, inv.n + n); else s.inv.push({ slot: s.inv.length, name: bn, d: bn, n: n, kind: 'block' }); savedInv[s.name] = s.inv.map(x => ({ name: x.name, n: x.n })); saveInvs(); q(s, invOf(s)); say('已给予 ' + bn + ' × ' + n); return true; }
+      if (cmd === 'gamemode' || cmd === 'gm') { if (!needOp()) return true; const m = (args[0] || '').toLowerCase(); const mode = (m === 'c' || m === 'creative' || m === '1') ? 'creative' : (m === 's' || m === 'survival' || m === '0') ? 'survival' : ''; if (!mode) { say('用法：/gamemode <survival|creative>'); return true; } q(s, { t: 'gamemode', mode }); say('游戏模式已切换为 ' + mode); return true; }
+      if (cmd === 'time') { if (!needOp()) return true; const v = (args[1] || args[0] || '').toLowerCase(); q(s, { t: 'time', value: v === 'night' ? 13000 : 0 }); say('时间已设为 ' + (v === 'night' ? '夜晚' : '白天')); return true; }
+      if (cmd === 'op') { if (!needOp()) return true; const nm = args[0]; if (!nm) { say('用法：/op <玩家名>'); return true; } if (!ops.some(x => x.toLowerCase() === nm.toLowerCase())) { ops.push(nm); saveOps(); } bcast({ t: 'sys', text: nm + ' 已被设为 OP' }, null); return true; }
+      if (cmd === 'deop') { if (!needOp()) return true; const nm = (args[0] || '').toLowerCase(); ops = ops.filter(x => x.toLowerCase() !== nm); saveOps(); say('已移除 OP：' + nm); return true; }
+      say('未知命令：/' + cmd + '（/help 查看）'); return true;
+    }
     bcast({ t: 'chat', text: '<' + s.name + '> ' + text }, null); return true;
   }
   if (t === 'dig') {
