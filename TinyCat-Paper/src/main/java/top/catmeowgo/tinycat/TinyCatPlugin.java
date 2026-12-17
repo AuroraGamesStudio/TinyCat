@@ -264,28 +264,27 @@ public class TinyCatPlugin extends JavaPlugin {
     Chunk ch = w.getChunkAt(cx, cz);
     ChunkSnapshot snap;
     try { snap = ch.getChunkSnapshot(false, false, false); } catch (Exception e) { return; }
-    List<String> pal = new ArrayList<>(); Map<String, Integer> pi = new HashMap<>(); Map<Material, String> nameCache = new HashMap<>(); List<Integer> data = new ArrayList<>();
-    int bx = cx * 16, bz = cz * 16, topLimit = Math.min(255, w.getMaxHeight() - 1);
-    int[] hs = new int[256];
-    // 只发地表上下约 40 格（地下深层由客户端自己铺石头），大幅缩小 JSON 体积与客户端 setBlock 次数
+    // 紧凑二进制区块：16x256x16 = 65536 字节，每字节调色板索引（0=空气），base64 后再 gzip，体积只有原来 JSON 的几十分之一
+    List<String> pal = new ArrayList<>(); pal.add("air"); Map<String, Integer> pi = new HashMap<>(); pi.put("air", 0); Map<Material, Integer> mcache = new HashMap<>();
+    byte[] buf = new byte[65536];
+    int topLimit = Math.min(255, w.getMaxHeight() - 1), bottom = Math.max(0, w.getMinHeight());
     for (int lx = 0; lx < 16; lx++) for (int lz = 0; lz < 16; lz++) {
-      int top = 0;
-      for (int y = topLimit; y >= 0; y--) { if (!snap.getBlockType(lx, y, lz).isAir()) { top = y; break; } }
-      hs[lz * 16 + lx] = top + 1;
-      int y0 = Math.max(0, top - 24), y1 = Math.min(topLimit, top + 16);
-      for (int y = y0; y <= y1; y++) {
+      int colBase = (lx << 12) | lz;
+      for (int y = bottom; y <= topLimit; y++) {
         Material mt = snap.getBlockType(lx, y, lz);
         if (mt.isAir()) continue;
-        String nm = nameCache.get(mt); if (nm == null) { nm = mt.getKey().getKey(); nameCache.put(mt, nm); }
-        if (nm.endsWith("_air")) continue;
-        final String fnm2 = nm;
-        int idx = pi.computeIfAbsent(fnm2, k -> { pal.add(k); return pal.size() - 1; });
-        data.add(bx + lx); data.add(y); data.add(bz + lz); data.add(idx);
+        Integer idx = mcache.get(mt);
+        if (idx == null) {
+          String nm = mt.getKey().getKey(); if (nm.endsWith("_air")) nm = "air";
+          Integer existing = pi.get(nm);
+          if (existing == null) { if (pal.size() >= 255) { idx = 255; } else { pal.add(nm); existing = pal.size() - 1; pi.put(nm, existing); } }
+          idx = existing != null ? existing : 255; mcache.put(mt, idx);
+        }
+        buf[colBase | (y << 4)] = (byte) (int) idx;
       }
     }
-    JsonObject m = new JsonObject(); m.addProperty("t", "chunk"); m.addProperty("cx", cx); m.addProperty("cz", cz);
-    m.add("pal", gson.toJsonTree(pal)); m.add("data", gson.toJsonTree(data));
-    JsonObject deep = new JsonObject(); deep.addProperty("name", "stone"); deep.add("hs", gson.toJsonTree(hs)); m.add("deep", deep);
+    JsonObject m = new JsonObject(); m.addProperty("t", "chunkbin"); m.addProperty("cx", cx); m.addProperty("cz", cz);
+    m.add("pal", gson.toJsonTree(pal)); m.addProperty("data", Base64.getEncoder().encodeToString(buf));
     push(s, m);
   }
 
