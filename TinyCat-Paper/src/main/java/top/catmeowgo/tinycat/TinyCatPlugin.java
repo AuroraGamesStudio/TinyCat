@@ -47,6 +47,8 @@ public class TinyCatPlugin extends JavaPlugin {
     final List<Runnable> waiters = new ArrayList<>();
     long lastPoll = System.currentTimeMillis();
     double x, y, z, yaw;
+    final Set<Long> sentChunks = new HashSet<>();
+    long lastChunkKey = Long.MIN_VALUE;
   }
 
   @Override
@@ -105,12 +107,8 @@ public class TinyCatPlugin extends JavaPlugin {
           push(s, msg("log", "msg", "正在进入 Paper 服务器…"));
           JsonObject sm = new JsonObject(); sm.addProperty("t", "spawn"); sm.addProperty("version", "TinyCat Paper");
           sm.addProperty("x", s.x); sm.addProperty("y", s.y); sm.addProperty("z", s.z); push(s, sm);
-          int rx = s.x < 0 ? (int) Math.floor(s.x) >> 4 : (int) s.x >> 4, rz = s.z < 0 ? (int) Math.floor(s.z) >> 4 : (int) s.z >> 4;
-          int rad = Math.max(0, Math.min(4, getConfig().getInt("chunk-radius", 2)));
-          for (int dx = -rad; dx <= rad; dx++) for (int dz = -rad; dz <= rad; dz++) {
-            final int cx = rx + dx, cz = rz + dz;
-            Bukkit.getScheduler().runTaskLater(this, () -> sendChunk(w, s, cx, cz), (long) (1 + Math.abs(dx) + Math.abs(dz)) * 2L);
-          }
+          int rx = (int) Math.floor(s.x) >> 4, rz = (int) Math.floor(s.z) >> 4;
+          reqChunks(s, w, rx, rz);
           Bukkit.getScheduler().runTaskLater(this, () -> push(s, invMsg(s)), 10L);
           push(s, stateMsg());
           push(s, sys("欢迎来到 TinyCat Paper 服务器！左键挖方块、右键放方块，按 T 聊天。"));
@@ -186,7 +184,15 @@ public class TinyCatPlugin extends JavaPlugin {
     World w = Bukkit.getWorlds().get(0);
     String t = j.has("t") ? j.get("t").getAsString() : "chat";
     if (t.equals("quit")) { sessions.remove(s.sid); bcast(sys(s.name + " 离开了游戏"), s); return; }
-    if (j.has("x") && j.get("x").isJsonPrimitive()) { try { s.x = j.get("x").getAsDouble(); s.y = j.get("y").getAsDouble(); s.z = j.get("z").getAsDouble(); } catch (Exception ignored) {} }
+    if (t.equals("pos") && j.has("x") && j.get("x").isJsonPrimitive()) {
+      try {
+        s.x = j.get("x").getAsDouble(); s.y = j.get("y").getAsDouble(); s.z = j.get("z").getAsDouble();
+        int ccx = (int) Math.floor(s.x) >> 4, ccz = (int) Math.floor(s.z) >> 4;
+        long ck = (((long) ccx) << 32) ^ (ccz & 0xffffffffL);
+        if (ck != s.lastChunkKey) { s.lastChunkKey = ck; reqChunks(s, w, ccx, ccz); }
+      } catch (Exception ignored) {}
+      return;
+    }
     int minY = w.getMinHeight(), maxY = w.getMaxHeight() - 1, clientMaxY = 255;
     if (t.equals("chat")) {
       String text = j.has("text") ? j.get("text").getAsString().trim() : "";
@@ -195,7 +201,17 @@ public class TinyCatPlugin extends JavaPlugin {
       if (text.startsWith("/")) {
         // 只放行白名单指令，避免网页端执行 op/stop 等危险指令
         if (text.equals("/list")) { StringBuilder sb = new StringBuilder("在线玩家："); for (Player p : Bukkit.getOnlinePlayers()) sb.append(p.getName()).append(' '); push(s, sys(sb.toString())); }
-        else push(s, sys("TinyCat 网页端只允许 /list 和聊天"));
+        else if (text.startsWith("/gamemode ") || text.startsWith("/gm ")) {
+          String[] sp = text.split("\\s+"); String m = sp.length > 1 ? sp[1].toLowerCase() : "survival";
+          if (m.equals("0")) m = "survival"; else if (m.equals("1")) m = "creative"; else if (m.equals("2")) m = "adventure"; else if (m.equals("3")) m = "spectator";
+          if (!m.equals("survival") && !m.equals("creative") && !m.equals("adventure") && !m.equals("spectator")) { push(s, sys("未知游戏模式: " + m)); return; }
+          final String fm = m;
+          JsonObject gm = new JsonObject(); gm.addProperty("t", "gamemode"); gm.addProperty("mode", fm); push(s, gm);
+          push(s, sys("游戏模式已切换为 " + fm));
+          Player pl = Bukkit.getPlayerExact(s.name);
+          if (pl != null) { try { pl.setGameMode(org.bukkit.GameMode.valueOf(fm.toUpperCase(Locale.ROOT))); } catch (Exception ignored) {} }
+        }
+        else push(s, sys("TinyCat 网页端只允许 /list、/gamemode 和聊天"));
         return;
       }
       String line = "<" + s.name + "> " + text;
@@ -224,6 +240,17 @@ public class TinyCatPlugin extends JavaPlugin {
       b.setType(Material.STONE, true);
       bcast(block(x, y, z, "stone"), null);
       return;
+    }
+  }
+
+  // 只发还没发过的区块，并围绕当前中心按距离排队发送（玩家移动时流式补新区块）
+  private void reqChunks(Sess s, World w, int cx, int cz) {
+    int rad = Math.max(0, Math.min(4, getConfig().getInt("chunk-radius", 2)));
+    for (int dx = -rad; dx <= rad; dx++) for (int dz = -rad; dz <= rad; dz++) {
+      final int nx = cx + dx, nz = cz + dz;
+      long key = (((long) nx) << 32) ^ (nz & 0xffffffffL);
+      if (!s.sentChunks.add(key)) continue;
+      Bukkit.getScheduler().runTaskLater(this, () -> sendChunk(w, s, nx, nz), (long) (1 + Math.abs(dx) + Math.abs(dz)) * 2L);
     }
   }
 
