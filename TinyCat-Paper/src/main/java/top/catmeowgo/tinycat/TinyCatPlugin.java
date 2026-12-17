@@ -90,7 +90,7 @@ public class TinyCatPlugin extends JavaPlugin {
       if (path.equals("/api/status")) {
         JsonObject o = new JsonObject(); o.addProperty("ok", true); o.addProperty("name", "TinyCat Paper");
         o.addProperty("version", "Paper " + Bukkit.getMinecraftVersion() + " · TinyCat 1.0");
-        JsonObject pl = new JsonObject(); pl.addProperty("online", Bukkit.getOnlinePlayers().size()); pl.addProperty("max", Bukkit.getMaxPlayers());
+        JsonObject pl = new JsonObject(); pl.addProperty("online", Bukkit.getOnlinePlayers().size() + sessions.size()); pl.addProperty("max", Bukkit.getMaxPlayers());
         o.add("players", pl); o.addProperty("motd", Bukkit.getMotd());
         send(ex, 200, gson.toJson(o)); return;
       }
@@ -99,6 +99,8 @@ public class TinyCatPlugin extends JavaPlugin {
         String nm = j.has("name") ? j.get("name").getAsString().replaceAll("[^A-Za-z0-9_]", "") : "Player";
         if (nm.length() < 3) nm = "Player" + (100 + new Random().nextInt(900));
         if (nm.length() > 16) nm = nm.substring(0, 16);
+        int cap = Bukkit.getMaxPlayers(), cur = Bukkit.getOnlinePlayers().size() + sessions.size();
+        if (cur >= cap) { JsonObject r0 = new JsonObject(); r0.addProperty("ok", false); r0.addProperty("error", "服务器已满（" + cap + " 人）"); send(ex, 200, gson.toJson(r0)); return; }
         Sess s = new Sess(); s.sid = "pt" + UUID.randomUUID().toString().replace("-", "").substring(0, 10); s.name = nm; s.eid = 5000 + new Random().nextInt(4000);
         sessions.put(s.sid, s);
         final String fnm = nm;
@@ -189,6 +191,13 @@ public class TinyCatPlugin extends JavaPlugin {
     if (t.equals("pos") && j.has("x") && j.get("x").isJsonPrimitive()) {
       try {
         s.x = j.get("x").getAsDouble(); s.y = j.get("y").getAsDouble(); s.z = j.get("z").getAsDouble();
+        if (s.y < -20) {
+          // 掉出世界由服务端传送回出生点（服务端权威，不让客户端自己判死/掉背包）
+          Location sp = w.getSpawnLocation();
+          s.x = sp.getX() + 0.5; s.y = Math.max(1, sp.getY()); s.z = sp.getZ() + 0.5;
+          JsonObject tp = new JsonObject(); tp.addProperty("t", "tp"); tp.addProperty("x", s.x); tp.addProperty("y", s.y); tp.addProperty("z", s.z); push(s, tp);
+          push(s, stateMsg()); push(s, sys("你掉出了世界，已由服务器传送回出生点"));
+        }
         int ccx = (int) Math.floor(s.x) >> 4, ccz = (int) Math.floor(s.z) >> 4;
         long ck = (((long) ccx) << 32) ^ (ccz & 0xffffffffL);
         if (ck != s.lastChunkKey) { s.lastChunkKey = ck; reqChunks(s, w, ccx, ccz); }
