@@ -107,7 +107,11 @@ public class TinyCatPlugin extends JavaPlugin {
         // 在主线程取出生点并发初始数据
         Bukkit.getScheduler().runTask(this, () -> {
           World w = Bukkit.getWorlds().get(0); Location sp = w.getSpawnLocation();
-          s.x = sp.getX() + 0.5; s.y = Math.max(0, sp.getY()); s.z = sp.getZ() + 0.5;
+          s.x = sp.getX() + 0.5; s.z = sp.getZ() + 0.5;
+          // 出生点用真实地表最高方块计算，避免客户端出生在山体/树/方块里面
+          int hy = 64;
+          try { hy = w.getHighestBlockYAt((int) Math.floor(s.x), (int) Math.floor(s.z)); } catch (Exception ignored) {}
+          s.y = Math.min(245, Math.max(2, hy + 2));
           push(s, msg("log", "msg", "正在进入 Paper 服务器…"));
           JsonObject sm = new JsonObject(); sm.addProperty("t", "spawn"); sm.addProperty("version", "TinyCat Paper");
           sm.addProperty("x", s.x); sm.addProperty("y", s.y); sm.addProperty("z", s.z); push(s, sm);
