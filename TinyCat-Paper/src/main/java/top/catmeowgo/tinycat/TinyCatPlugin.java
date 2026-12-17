@@ -28,6 +28,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.zip.GZIPOutputStream;
+import java.io.ByteArrayOutputStream;
 
 /**
  * TinyCat Paper 插件：内嵌一个 HTTP 服务（JDK 自带 HttpServer，不依赖额外库），
@@ -260,15 +262,18 @@ public class TinyCatPlugin extends JavaPlugin {
       try { w.getChunkAt(cx, cz).load(true); } catch (Exception e) { return; }
     }
     Chunk ch = w.getChunkAt(cx, cz);
-    // 用 ChunkSnapshot（纯数组读取，不在主线程反复创建 CraftBlock），否则 16x16x256 逐方块读取会把服务器卡死
     ChunkSnapshot snap;
     try { snap = ch.getChunkSnapshot(false, false, false); } catch (Exception e) { return; }
     List<String> pal = new ArrayList<>(); Map<String, Integer> pi = new HashMap<>(); Map<Material, String> nameCache = new HashMap<>(); List<Integer> data = new ArrayList<>();
     int bx = cx * 16, bz = cz * 16, topLimit = Math.min(255, w.getMaxHeight() - 1);
     int[] hs = new int[256];
+    // 只发地表上下约 40 格（地下深层由客户端自己铺石头），大幅缩小 JSON 体积与客户端 setBlock 次数
     for (int lx = 0; lx < 16; lx++) for (int lz = 0; lz < 16; lz++) {
-      int hi = 0;
-      for (int y = 0; y <= topLimit; y++) {
+      int top = 0;
+      for (int y = topLimit; y >= 0; y--) { if (!snap.getBlockType(lx, y, lz).isAir()) { top = y; break; } }
+      hs[lz * 16 + lx] = top + 1;
+      int y0 = Math.max(0, top - 24), y1 = Math.min(topLimit, top + 16);
+      for (int y = y0; y <= y1; y++) {
         Material mt = snap.getBlockType(lx, y, lz);
         if (mt.isAir()) continue;
         String nm = nameCache.get(mt); if (nm == null) { nm = mt.getKey().getKey(); nameCache.put(mt, nm); }
@@ -276,9 +281,7 @@ public class TinyCatPlugin extends JavaPlugin {
         final String fnm2 = nm;
         int idx = pi.computeIfAbsent(fnm2, k -> { pal.add(k); return pal.size() - 1; });
         data.add(bx + lx); data.add(y); data.add(bz + lz); data.add(idx);
-        hi = y;
       }
-      hs[lz * 16 + lx] = hi + 1;
     }
     JsonObject m = new JsonObject(); m.addProperty("t", "chunk"); m.addProperty("cx", cx); m.addProperty("cz", cz);
     m.add("pal", gson.toJsonTree(pal)); m.add("data", gson.toJsonTree(data));
@@ -322,6 +325,16 @@ public class TinyCatPlugin extends JavaPlugin {
     ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
     ex.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
     ex.getResponseHeaders().set("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    boolean gz = false;
+    String ae = ex.getRequestHeaders().getFirst("Accept-Encoding");
+    if (code != 204 && b.length > 1024 && ae != null && ae.contains("gzip")) {
+      try {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(b.length / 3);
+        try (GZIPOutputStream gos = new GZIPOutputStream(bos)) { gos.write(b); }
+        b = bos.toByteArray(); ex.getResponseHeaders().set("Content-Encoding", "gzip"); gz = true;
+      } catch (Exception ignored) {}
+    }
+    ex.getResponseHeaders().set("Vary", "Accept-Encoding");
     ex.sendResponseHeaders(code, code == 204 ? -1 : b.length);
     if (code != 204) try (OutputStream os = ex.getResponseBody()) { os.write(b); }
     ex.close();
